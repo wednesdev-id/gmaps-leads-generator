@@ -9,7 +9,9 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlsplit, urlunsplit, parse_qsl, urlencode
+
+TRACKING = {'authuser', 'hl', 'gl', 'entry', 'g_ep', 'g_st', 'rclk'}
 
 MAX_LIMIT = 250
 FIELDS = ("name", "rating", "reviews", "category", "address", "phone", "website", "maps_url")
@@ -22,7 +24,18 @@ def clean_text(value):
 def normalize_url(url):
     if not url:
         return ""
-    return re.sub(r"[?&](authuser|hl|gl|entry|g_ep|g_st)=[^&]*", "", url).rstrip("?&")
+    parts = urlsplit(url)
+    query = urlencode([(k, v) for k, v in parse_qsl(parts.query) if k not in TRACKING])
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
+
+
+def phone_key(phone):
+    digits = re.sub(r"\D", "", phone or "")
+    if digits.startswith("008"):  # International prefix, not a local mobile prefix.
+        digits = digits[2:]
+    if digits.startswith("08"):
+        digits = "62" + digits[1:]
+    return digits
 
 
 def parse_listing_cards(html):
@@ -103,9 +116,8 @@ def scrape(query, location, limit=30, timeout=35, headless=True):
                 if no_growth >= 4:
                     break
                 try:
-                    page.evaluate("() => { const f = document.querySelector('[role=\"feed\"]'); if (f) f.scrollTop = f.scrollHeight; }")
-                    page.mouse.wheel(0, 6000)
-                    page.wait_for_timeout(700)
+                    page.locator('[role="feed"]').evaluate("e => e.scrollBy(0, 1200)")
+                    page.wait_for_timeout(1500)
                 except Exception:
                     break
 
@@ -113,12 +125,13 @@ def scrape(query, location, limit=30, timeout=35, headless=True):
                 if len(results) >= limit or time.monotonic() >= deadline:
                     break
                 try:
-                    remaining = max(1000, min(12000, int((deadline-time.monotonic())*1000)))
-                    page.goto(candidate["maps_url"], wait_until="domcontentloaded", timeout=remaining)
+                    remaining = max(1000, min(30000, int((deadline-time.monotonic())*1000)))
+                    page.goto(candidate["maps_url"], wait_until="commit", timeout=remaining)
                     try:
-                        page.locator('button[data-item-id="address"], button[data-item-id*="phone"]').first.wait_for(timeout=min(7000, remaining))
+                        page.locator('button[data-item-id="address"], button[data-item-id*="phone"]').first.wait_for(timeout=min(12000, remaining))
                     except PlaywrightTimeout:
                         pass
+                    page.wait_for_timeout(1200)
                     def text(selector):
                         try:
                             return clean_text(page.locator(selector).first.inner_text(timeout=1500))
@@ -134,17 +147,17 @@ def scrape(query, location, limit=30, timeout=35, headless=True):
                     rating = re.search(r"\d+(?:[.,]\d+)?", ratingline)
                     reviews = re.search(r"[\d,.]+", ratingline[rating.end():]) if rating else None
                     phone = re.search(r"[+()\d][+()\d .-]{6,}\d", text('button[data-item-id*="phone"]'))
-                    phone_key = re.sub(r"\D", "", phone.group(0)) if phone else ""
-                    if phone_key and phone_key in phones:
+                    normalized_phone = phone_key(phone.group(0)) if phone else ""
+                    if normalized_phone and normalized_phone in phones:
                         print(f"Skipping duplicate phone: {name}", file=sys.stderr)
                         continue
-                    if phone_key:
-                        phones.add(phone_key)
+                    if normalized_phone:
+                        phones.add(normalized_phone)
                     website = attr('a[data-item-id="authority"]', "href")
                     results.append({"name": name, "rating": rating.group(0).replace(",", ".") if rating else "", "reviews": reviews.group(0) if reviews else "", "category": text('button[jsaction*="category"]'), "address": text('button[data-item-id="address"]'), "phone": phone.group(0) if phone else "", "website": website, "maps_url": candidate["maps_url"]})
                     print(f"Collected {len(results)}/{limit}: {name}", file=sys.stderr)
                 except Exception as exc:
-                    print(f"Skipping listing {candidate['name']}: {type(exc).__name__}", file=sys.stderr)
+                    print(f"Skipping listing {candidate['name']}: {type(exc).__name__}: {exc}", file=sys.stderr)
         finally:
             browser.close()
     return results

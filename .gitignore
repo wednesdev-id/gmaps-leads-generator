@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .venv/
 .env
-*.csv
-*.json
-!package.json
+maps_leads.csv
+maps_leads.json
+leads*.csv
+leads*.json
