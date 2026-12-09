@@ -1,0 +1,7 @@
+scrapling==0.5
+tenacity==9.2.1
+pandas==3.0.6
+openpyxl==3.1.5
+google-api-python-client==2.201.0
+google-auth==2.62.0
+# cloakbrowser is installed from its existing private/runtime distribution, not PyPI.

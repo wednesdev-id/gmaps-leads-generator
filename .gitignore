@@ -6,3 +6,7 @@ maps_leads.csv
 maps_leads.json
 leads*.csv
 leads*.json
+# Production scraper: never commit credentials or scraped history
+production/.env
+production/service-account.json
+production/data/
