@@ -7,6 +7,21 @@ import json
 import pandas as pd
 from playwright.sync_api import sync_playwright
 
+# Modul lokal sejajar script ini (production/).
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from resilience import (  # noqa: E402
+    at_end_of_list,
+    feed_ready,
+    goto_with_retry,
+    handle_challenge,
+)
+
+# Target lead harian yang diminta user (maksimum per run).
+LEADS_TARGET = int(os.environ.get('LEADS_TARGET', '100'))
+# Lead tanpa telepon tidak bisa dihubungi -> bukan lead valid.
+REQUIRE_PHONE = os.environ.get('REQUIRE_PHONE', '1') not in ('0', 'false', 'False')
+
 HISTORY_FILE = os.environ.get('SCRAPE_HISTORY_FILE', './data/scraped_history.json')
 SPREADSHEET_ID = os.environ.get('LEADS_SPREADSHEET_ID', '')
 
@@ -66,12 +81,15 @@ def extract_city(address, fallback="Jogja"):
         return m.group(1).strip()
     return fallback
 
-def scrape_maps(query="resto atau cafe", daerah="Jogja", max_results=50):
+def scrape_maps(query="resto atau cafe", daerah="Jogja", max_results=50, deadline=None, headed=False, history=None):
     chrome_path = os.path.expanduser('~/.cloakbrowser/chromium-146.0.7680.177.5/chrome')
     results = []
     links = []
-    
-    history = load_history()
+    run_deadline = deadline or (time.monotonic() + 1500)
+
+    # Shared history across niches so one run never re-proposes a lead it
+    # already collected earlier in the same run.
+    history = history if history is not None else load_history()
     history_cids = {re.search(r'1s(0x[0-9a-f]+:0x[0-9a-f]+)', u).group(1) for u in history['urls'].keys() if re.search(r'1s(0x[0-9a-f]+:0x[0-9a-f]+)', u)}
     
     terms = [q.strip() for q in re.split(r'\s+atau\s+|\s*,\s*|\s*/\s*', query) if q.strip()]
@@ -88,10 +106,18 @@ def scrape_maps(query="resto atau cafe", daerah="Jogja", max_results=50):
             f"{t} {daerah} Timur",
             f"{t} {daerah} Selatan",
             f"{t} {daerah} Barat",
-            f"{t} {daerah} Utara"
+            f"{t} {daerah} Utara",
+            f"{t} dekat saya {daerah}",
+            f"{t} murah {daerah}",
+            f"{t} buka sekarang {daerah}",
+            f"{t} {daerah} pusat",
+            f"{t} {daerah} terdekat"
         ])
     
-    candidate_target = int(max_results * 1.3) + 10
+    # Many listings have no phone, so gather extra candidates: hitting the
+    # lead target needs more raw places than leads wanted.
+    factor = float(os.environ.get('CANDIDATE_FACTOR', '3'))
+    candidate_target = int(max_results * max(1.3, factor)) + 10
     with sync_playwright() as p:
         b = p.chromium.launch(executable_path=chrome_path, headless=True)
         context = b.new_context(viewport={'width': 1280, 'height': 800})
@@ -103,18 +129,22 @@ def scrape_maps(query="resto atau cafe", daerah="Jogja", max_results=50):
                 break
             print(f"Mencari dengan keyword: '{search_query}'...")
             search_url = f"https://www.google.com/maps/search/{search_query.replace(' ', '+')}"
-            try:
-                page.goto(search_url, timeout=20000)
-                page.wait_for_selector('[role="feed"]', timeout=8000)
-            except:
-                print("Tidak menemukan feed.")
+            if time.monotonic() >= run_deadline:
+                print('Deadline run habis sebelum niche ini diproses.')
+                break
+            if not goto_with_retry(page, search_url, deadline=run_deadline,
+                                   sleep=time.sleep, headed=headed):
+                print('Tidak bisa membuka halaman pencarian (challenge/retry).')
+                continue
+            if not feed_ready(page):
+                print('Feed Maps tidak muncul.')
                 continue
             
             feed = page.locator('[role="feed"]')
             prev_seen_count = 0
             no_new_links_count = 0
             
-            for _ in range(15):
+            for _ in range(int(os.environ.get('MAX_SCROLLS', '40'))):
                 elements = page.query_selector_all('a[href*="/maps/place/"]')
                 # Track raw elements seen (not just new ones) so a saturated
                 # history does not fake "feed exhausted" after 2 scrolls.
@@ -148,14 +178,17 @@ def scrape_maps(query="resto atau cafe", daerah="Jogja", max_results=50):
                     
                 prev_seen_count = seen_count
                 
-                if no_new_links_count >= 3:
+                if no_new_links_count >= 3 or at_end_of_list(page):
                     break
                     
                 try:
-                    feed.hover(timeout=1000)
-                    page.mouse.wheel(0, 10000)
-                    time.sleep(0.5)
-                except:
+                    # Scroll in steps so Google actually loads the next page of
+                    # cards; one big wheel often skips past the lazy-load trigger.
+                    for _ in range(5):
+                        feed.hover(timeout=2000)
+                        page.mouse.wheel(0, 1600)
+                        time.sleep(0.25)
+                except Exception:
                     break
                 
         print(f"Mengumpulkan link kandidat selesai. Memulai ekstraksi detail sampai dapat {max_results} data BARU...")
@@ -166,9 +199,28 @@ def scrape_maps(query="resto atau cafe", daerah="Jogja", max_results=50):
             name = item['name']
             href = item['href']
             print(f"[{len(results)+1}/{max_results}] Detail: {name}")
+            if time.monotonic() >= run_deadline:
+                print('Deadline run habis; berhenti ekstraksi detail.')
+                break
             try:
-                page.goto(href, timeout=15000)
-                time.sleep(0.8)
+                # 'commit' = jangan tunggu seluruh DOM; widget kontak dirender
+                # oleh JS Maps setelah commit, kita menunggu selector-nya saja.
+                if not goto_with_retry(page, href, deadline=run_deadline,
+                                       sleep=time.sleep, headed=headed,
+                                       wait_until='commit'):
+                    print(f'  -> Skip (navigasi): {name}')
+                    continue
+                # Tunggu h1 (judul place) lalu poll cepat untuk widget kontak.
+                # Fixed sleep 9s per listing = 100 lead jadi 40 menit.
+                try:
+                    page.wait_for_selector('h1', timeout=6000)
+                except Exception:
+                    pass
+                poll_deadline = time.monotonic() + 4
+                while time.monotonic() < poll_deadline:
+                    if page.query_selector('button[data-item-id*="phone"], button[data-item-id="address"]'):
+                        break
+                    time.sleep(0.2)
                 
                 website_el = page.query_selector('a[data-item-id="authority"]')
                 website = website_el.get_attribute('href') if website_el else "-"
@@ -189,6 +241,12 @@ def scrape_maps(query="resto atau cafe", daerah="Jogja", max_results=50):
                 
                 cp = clean_phone(phone)
                 cid = place_id(href)
+
+                # A lead without a phone number cannot be contacted, so it is
+                # not a valid lead. REQUIRE_PHONE=0 disables this filter.
+                if REQUIRE_PHONE and not is_valid_wa(phone):
+                    print(f"  -> Skip (tanpa telepon valid): {name}")
+                    continue
                 
                 # Phone-based dedup: same name with a NEW phone = new lead
                 # (chain branches share a name). Duplicate phone = skip.
@@ -220,7 +278,10 @@ def scrape_maps(query="resto atau cafe", daerah="Jogja", max_results=50):
                 history_cids.add(cid)
                     
             except Exception as e:
-                continue
+                print(f'  -> Detail gagal: {name}: {type(e).__name__}: {e}')
+                if handle_challenge(page, sleep=time.sleep, headed=headed):
+                    continue
+                break
                 
         b.close()
     
@@ -237,7 +298,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--query', type=str, default="")
     parser.add_argument('--daerah', type=str, default="")
-    parser.add_argument('--limit', type=int, default=50)
+    parser.add_argument('--limit', type=int, default=LEADS_TARGET,
+                        help='Target lead valid per run (default: LEADS_TARGET env or 100)')
+    parser.add_argument('--minutes', type=int, default=int(os.environ.get('SCRAPE_MINUTES', '25')),
+                        help='Batas waktu total run dalam menit')
+    parser.add_argument('--headed', action='store_true', help='Tampilkan browser (captcha manual)')
     args = parser.parse_args()
     
     schedule = {
@@ -270,15 +335,31 @@ if __name__ == '__main__':
     else:
         niches = [(args.query, args.daerah)]
 
-    data = []
+    # Run budget: keeps a single cron run bounded even while chasing 100 leads.
+    run_deadline = time.monotonic() + max(1, args.minutes) * 60
+    target = max(1, args.limit)
+    data, history = [], load_history()
+    used_niches = []
+
     for q, d in niches:
-        data = scrape_maps(q, d, args.limit)
-        if data:
-            args.query, args.daerah = q, d
+        if len(data) >= target or time.monotonic() >= run_deadline:
             break
+        remaining = target - len(data)
+        print(f"--- Niche '{q}' di {d} (butuh {remaining} lead lagi) ---")
+        batch = scrape_maps(q, d, remaining, deadline=run_deadline,
+                            headed=args.headed, history=history)
+        if batch:
+            used_niches.append((q, d))
+            data.extend(batch)
+        else:
+            print(f"Niche '{q}' di {d} tidak menghasilkan lead baru.")
         if not auto_niche:
             break
-        print(f"Niche '{q}' di {d} kosong (semua sudah ada di history). Coba niche berikutnya...")
+
+    if used_niches:
+        args.query = ' + '.join(q for q, _ in used_niches)
+        args.daerah = used_niches[0][1]
+    print(f"Total lead BARU terkumpul: {len(data)}/{target}")
     if not data:
         print("Tidak ada usaha BARU yang ditemukan/diekstrak.")
         exit(1)
