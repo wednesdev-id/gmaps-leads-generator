@@ -127,30 +127,28 @@ def _scrapling_path(query, daerah, max_results, run_deadline, history):
 
 
 def scrape_maps(query="resto atau cafe", daerah="Jogja", max_results=50, deadline=None, headed=False, history=None):
-    """Browser first; Scrapling HTTP when the browser cannot run.
+    """Scrapling HTTP first (no browser); Chromium only when it fails.
 
-    SCRAPER_ENGINE=scrapling skips Chromium entirely; auto (default) falls
-    back to Scrapling when launch fails or yields nothing.
+    SCRAPER_ENGINE=auto (default) tries the browser-free path then falls back
+    to Chromium; =browser skips Scrapling; =scrapling skips Chromium.
     """
     run_deadline = deadline or (time.monotonic() + 1500)
     history = history if history is not None else load_history()
     engine = os.environ.get('SCRAPER_ENGINE', 'auto').strip().lower()
 
-    if engine == 'scrapling':
-        return _scrapling_path(query, daerah, max_results, run_deadline, history)
+    if engine == 'browser':
+        return _browser_scrape(query, daerah, max_results, run_deadline, headed, history)
 
     try:
-        results = _browser_scrape(query, daerah, max_results, run_deadline, headed, history)
-    except Exception as exc:  # noqa: BLE001 - any launch/browser failure -> fallback
-        print(f'[engine] browser gagal: {type(exc).__name__}: {exc}', flush=True)
+        results = _scrapling_path(query, daerah, max_results, run_deadline, history)
+    except Exception as exc:  # noqa: BLE001 - any HTTP/parse failure -> browser
+        print(f'[engine] scrapling gagal: {type(exc).__name__}: {exc}', flush=True)
         results = []
 
-    if results or engine == 'browser':
+    if results or engine == 'scrapling':
         return results
-    if engine == 'auto':
-        print('[engine] fallback ke scrapling (tanpa browser)', flush=True)
-        return _scrapling_path(query, daerah, max_results, run_deadline, history)
-    return results
+    print('[engine] fallback ke browser (chromium)', flush=True)
+    return _browser_scrape(query, daerah, max_results, run_deadline, headed, history)
 
 
 def _browser_scrape(query="resto atau cafe", daerah="Jogja", max_results=50, deadline=None, headed=False, history=None):

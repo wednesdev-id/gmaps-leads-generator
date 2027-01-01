@@ -6,8 +6,7 @@ dan nama container DB diambil dari environment, bukan hardcoded.
 
 ## Alur
 
-1. `scrape_maps.py` — ambil bisnis dari Google Maps (Playwright, tanpa API key),
-   dedup berbasis nomor telepon/Place ID lewat `SCRAPE_HISTORY_FILE`.
+1. `scrape_maps.py` — ambil bisnis dari Google Maps lewat Scrapling HTTP (fetch Maps XHR via curl_cffi TLS fingerprint, tanpa browser), parser proto-JSON card. Chromium/Cloakbrowser hanya fallback bila HTTP gagal atau `SCRAPER_ENGINE=browser`. Dedup berbasis nomor telepon/Place ID lewat `SCRAPE_HISTORY_FILE`.
 2. `upload_sheets.py` — tulis tab harian + Master Data, dedup nama & telepon.
 3. `crm_sync.py` — dorong lead ber-no-WA valid ke tabel `Contact` Support CRM.
 
@@ -29,6 +28,15 @@ File itu dan `.env` tidak ikut git.
 ./scrape_maps_daily.sh                                  # auto-niche harian
 ./scrape_maps_daily.sh --query "klinik gigi" --daerah "Jakarta" --limit 50
 ```
+
+## Engine
+
+`SCRAPER_ENGINE=auto` (default): Scrapling HTTP dulu (0 browser, ~20 detik per 50 lead); kalau gagal/yield kosong, baru Chromium/Cloakbrowser.
+
+- `SCRAPER_ENGINE=scrapling` — cuma HTTP, jangan pernah buka browser.
+- `SCRAPER_ENGINE=browser` — skip Scrapling, pakai Playwright + Cloakbrowser (`--headed` opsional buat CAPTCHA manual).
+
+Deps Scrapling (lihat `requirements-scraper.txt`): `scrapling==0.5.4`, `curl_cffi==0.18.0`, `patchright==1.66.1`, `browserforge==2.1.1`, `playwright-blocker==1.2.0`.
 
 ## Pasang ke cron Hermes (nol token LLM)
 
