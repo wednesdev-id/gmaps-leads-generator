@@ -68,13 +68,23 @@ def is_challenge(page):
     return False
 
 
-def feed_ready(page, timeout=8000):
-    """Wait for the Maps result feed; False when it never renders."""
-    try:
-        page.wait_for_selector(FEED_SELECTOR, timeout=timeout)
-        return True
-    except Exception:
-        return False
+def feed_ready(page, timeout=30000):
+    """Wait for the Maps result feed; False when it never renders.
+
+    Polls locator.count() instead of wait_for_selector(): with
+    wait_until='commit' the main frame is still loading and Playwright's
+    selector wait blocks on frame stability even when the feed is on screen.
+    Maps feed renders ~20s after navigation on this host.
+    """
+    deadline = time.monotonic() + timeout / 1000.0
+    while time.monotonic() < deadline:
+        try:
+            if page.locator(FEED_SELECTOR).count():
+                return True
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return False
 
 
 def at_end_of_list(page):
@@ -190,7 +200,7 @@ def handle_challenge(page, retries=2, sleep=time.sleep, headed=False):
 
     token = solve_recaptcha(page, sleep=sleep)
     if token:
-        if feed_ready(page, timeout=8000):
+        if feed_ready(page, timeout=30000):
             return True
 
     if headed:

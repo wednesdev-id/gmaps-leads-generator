@@ -1,4 +1,8 @@
-scrapling==0.5
+scrapling==0.5.4
+curl_cffi==0.18.0
+patchright==1.66.1
+browserforge==2.1.1
+playwright-blocker==1.2.0
 tenacity==9.2.1
 pandas==3.0.6
 openpyxl==3.1.5

@@ -21,6 +21,14 @@ from resilience import (  # noqa: E402
 LEADS_TARGET = int(os.environ.get('LEADS_TARGET', '100'))
 # Lead tanpa telepon tidak bisa dihubungi -> bukan lead valid.
 REQUIRE_PHONE = os.environ.get('REQUIRE_PHONE', '1') not in ('0', 'false', 'False')
+# Ekstraksi detail: jumlah page paralel + poll maks per listing (detik).
+DETAIL_WORKERS = int(os.environ.get('DETAIL_WORKERS', '3'))
+DETAIL_WAIT_S = float(os.environ.get('DETAIL_WAIT_S', '4'))
+SOCIAL_DOMAINS = ('instagram.com', 'facebook.com', 'bit.ly', 'drive.google.com',
+                  'linktr.ee', 'localo.site', 'sites.google.com')
+import threading
+HISTORY_LOCK = threading.Lock()
+CHALLENGE_HIT = threading.Event()
 
 HISTORY_FILE = os.environ.get('SCRAPE_HISTORY_FILE', './data/scraped_history.json')
 SPREADSHEET_ID = os.environ.get('LEADS_SPREADSHEET_ID', '')
@@ -81,7 +89,71 @@ def extract_city(address, fallback="Jogja"):
         return m.group(1).strip()
     return fallback
 
+def _history_cids(history):
+    return {m.group(1) for m in
+            (re.search(r'1s(0x[0-9a-f]+:0x[0-9a-f]+)', u) for u in history['urls']) if m}
+
+
+def _scrapling_path(query, daerah, max_results, run_deadline, history):
+    """Browser-free path: same keyword variations, HTTP through Scrapling."""
+    from scrapling_fallback import fetch_leads
+
+    terms = [q.strip() for q in re.split(r'\s+atau\s+|\s*,\s*|\s*/\s*', query) if q.strip()]
+    if not terms:
+        terms = [query]
+    variations = []
+    for t in terms:
+        variations.extend([
+            f'{t} {daerah}',
+            f'{t} terbaik di {daerah}',
+            f'{t} dekat saya {daerah}',
+            f'{t} {daerah} Timur',
+            f'{t} {daerah} Barat',
+            f'{t} murah {daerah}',
+        ])
+
+    history_cids = _history_cids(history)
+    collected = []
+    for kw in variations:
+        if len(collected) >= max_results or time.monotonic() >= run_deadline:
+            break
+        print(f"Mencari dengan keyword: '{kw}'...", flush=True)
+        collected.extend(fetch_leads(
+            kw, daerah, max_results - len(collected), run_deadline, history, history_cids,
+            clean_phone, is_valid_wa, is_new_lead, norm_name, place_id, extract_city,
+            require_phone=REQUIRE_PHONE,
+        ))
+    return collected
+
+
 def scrape_maps(query="resto atau cafe", daerah="Jogja", max_results=50, deadline=None, headed=False, history=None):
+    """Browser first; Scrapling HTTP when the browser cannot run.
+
+    SCRAPER_ENGINE=scrapling skips Chromium entirely; auto (default) falls
+    back to Scrapling when launch fails or yields nothing.
+    """
+    run_deadline = deadline or (time.monotonic() + 1500)
+    history = history if history is not None else load_history()
+    engine = os.environ.get('SCRAPER_ENGINE', 'auto').strip().lower()
+
+    if engine == 'scrapling':
+        return _scrapling_path(query, daerah, max_results, run_deadline, history)
+
+    try:
+        results = _browser_scrape(query, daerah, max_results, run_deadline, headed, history)
+    except Exception as exc:  # noqa: BLE001 - any launch/browser failure -> fallback
+        print(f'[engine] browser gagal: {type(exc).__name__}: {exc}', flush=True)
+        results = []
+
+    if results or engine == 'browser':
+        return results
+    if engine == 'auto':
+        print('[engine] fallback ke scrapling (tanpa browser)', flush=True)
+        return _scrapling_path(query, daerah, max_results, run_deadline, history)
+    return results
+
+
+def _browser_scrape(query="resto atau cafe", daerah="Jogja", max_results=50, deadline=None, headed=False, history=None):
     chrome_path = os.path.expanduser('~/.cloakbrowser/chromium-146.0.7680.177.5/chrome')
     results = []
     links = []
@@ -90,6 +162,7 @@ def scrape_maps(query="resto atau cafe", daerah="Jogja", max_results=50, deadlin
     # Shared history across niches so one run never re-proposes a lead it
     # already collected earlier in the same run.
     history = history if history is not None else load_history()
+    CHALLENGE_HIT.clear()
     history_cids = {re.search(r'1s(0x[0-9a-f]+:0x[0-9a-f]+)', u).group(1) for u in history['urls'].keys() if re.search(r'1s(0x[0-9a-f]+:0x[0-9a-f]+)', u)}
     
     terms = [q.strip() for q in re.split(r'\s+atau\s+|\s*,\s*|\s*/\s*', query) if q.strip()]
@@ -193,73 +266,63 @@ def scrape_maps(query="resto atau cafe", daerah="Jogja", max_results=50, deadlin
                 
         print(f"Mengumpulkan link kandidat selesai. Memulai ekstraksi detail sampai dapat {max_results} data BARU...")
         
-        for item in links:
-            if len(results) >= max_results:
-                break
-            name = item['name']
-            href = item['href']
-            print(f"[{len(results)+1}/{max_results}] Detail: {name}")
+        # Ekstraksi detail paralel: N halaman dalam satu browser, masing-masing
+        # worker punya page sendiri. KPI: 100 lead valid jauh di bawah deadline.
+        workers = int(os.environ.get('DETAIL_WORKERS', '3'))
+        from concurrent.futures import ThreadPoolExecutor
+
+        def extract(item):
+            name, href = item['name'], item['href']
             if time.monotonic() >= run_deadline:
-                print('Deadline run habis; berhenti ekstraksi detail.')
-                break
+                return None
+            wpage = context.new_page()
             try:
-                # 'commit' = jangan tunggu seluruh DOM; widget kontak dirender
-                # oleh JS Maps setelah commit, kita menunggu selector-nya saja.
-                if not goto_with_retry(page, href, deadline=run_deadline,
+                if not goto_with_retry(wpage, href, deadline=run_deadline,
                                        sleep=time.sleep, headed=headed,
                                        wait_until='commit'):
                     print(f'  -> Skip (navigasi): {name}')
-                    continue
-                # Tunggu h1 (judul place) lalu poll cepat untuk widget kontak.
-                # Fixed sleep 9s per listing = 100 lead jadi 40 menit.
+                    return None
                 try:
-                    page.wait_for_selector('h1', timeout=6000)
+                    wpage.wait_for_selector('h1', timeout=6000)
                 except Exception:
                     pass
-                poll_deadline = time.monotonic() + 4
+                poll_deadline = time.monotonic() + DETAIL_WAIT_S
                 while time.monotonic() < poll_deadline:
-                    if page.query_selector('button[data-item-id*="phone"], button[data-item-id="address"]'):
+                    if wpage.query_selector('button[data-item-id*="phone"], button[data-item-id="address"]'):
                         break
                     time.sleep(0.2)
-                
-                website_el = page.query_selector('a[data-item-id="authority"]')
+
+                website_el = wpage.query_selector('a[data-item-id="authority"]')
                 website = website_el.get_attribute('href') if website_el else "-"
-                
-                phone_el = page.query_selector('button[data-item-id*="phone"]')
+                phone_el = wpage.query_selector('button[data-item-id*="phone"]')
                 phone = phone_el.inner_text().replace('\ue0b0', '').strip() if phone_el else "-"
-                
-                addr_el = page.query_selector('button[data-item-id="address"]')
+                addr_el = wpage.query_selector('button[data-item-id="address"]')
                 addr = addr_el.inner_text().replace('\ue0c8', '').strip() if addr_el else "-"
-                
-                rating_el = page.query_selector('div.F7nice')
+                rating_el = wpage.query_selector('div.F7nice')
                 rating = rating_el.inner_text().replace('\n', ' ') if rating_el else "-"
-                
-                photo_el = page.query_selector('button img')
+                photo_el = wpage.query_selector('button img')
                 photo = photo_el.get_attribute('src') if photo_el else "-"
-                
-                has_web = "Ya" if website != "-" and not any(x in website.lower() for x in ('instagram.com', 'facebook.com', 'bit.ly', 'drive.google.com', 'linktr.ee', 'localo.site', 'sites.google.com')) else "Tidak"
-                
+
+                has_web = "Ya" if website != "-" and not any(x in website.lower() for x in SOCIAL_DOMAINS) else "Tidak"
                 cp = clean_phone(phone)
                 cid = place_id(href)
 
-                # A lead without a phone number cannot be contacted, so it is
-                # not a valid lead. REQUIRE_PHONE=0 disables this filter.
                 if REQUIRE_PHONE and not is_valid_wa(phone):
-                    print(f"  -> Skip (tanpa telepon valid): {name}")
-                    continue
-                
-                # Phone-based dedup: same name with a NEW phone = new lead
-                # (chain branches share a name). Duplicate phone = skip.
-                # Missing phone falls back to place identity (cid + name).
-                if not is_new_lead(name, cid, cp, history, history_cids):
-                    print(f"  -> Skip (dup): {name}")
-                    continue
-                
-                daerah_val = extract_city(addr, fallback=daerah)
-                
-                results.append({
+                    print(f'  -> Skip (tanpa telepon valid): {name}')
+                    return None
+                with HISTORY_LOCK:
+                    if not is_new_lead(name, cid, cp, history, history_cids):
+                        print(f'  -> Skip (dup): {name}')
+                        return None
+                    history['names'][norm_name(name)] = name
+                    history['urls'][href] = name
+                    if cp:
+                        history['phones'][cp] = name
+                    history_cids.add(cid)
+
+                return {
                     "Nama Usaha": name,
-                    "Daerah": daerah_val,
+                    "Daerah": extract_city(addr, fallback=daerah),
                     "Rating & Ulasan": rating,
                     "Telepon / WA": phone,
                     "Status WA": "Belum diverifikasi",
@@ -267,22 +330,36 @@ def scrape_maps(query="resto atau cafe", daerah="Jogja", max_results=50, deadlin
                     "Website": website,
                     "Alamat": addr,
                     "Foto": photo,
-                    "URL Maps": href
-                })
-                
-                # Add to history
-                history['names'][norm_name(name)] = name
-                history['urls'][href] = name
-                if cp:
-                    history['phones'][cp] = name
-                history_cids.add(cid)
-                    
+                    "URL Maps": href,
+                }
             except Exception as e:
                 print(f'  -> Detail gagal: {name}: {type(e).__name__}: {e}')
-                if handle_challenge(page, sleep=time.sleep, headed=headed):
-                    continue
-                break
-                
+                try:
+                    if not handle_challenge(wpage, sleep=time.sleep, headed=headed):
+                        CHALLENGE_HIT.set()
+                except Exception:
+                    pass
+                return None
+            finally:
+                try:
+                    wpage.close()
+                except Exception:
+                    pass
+
+        # Pool berhenti lebih awal: target tercapai / deadline / captcha belum
+        # terselesaikan (CHALLENGE_HIT) -> sisa kandidat tidak dibakar sia-sia.
+        index = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            while index < len(links):
+                if len(results) >= max_results or CHALLENGE_HIT.is_set() or time.monotonic() >= run_deadline:
+                    break
+                chunk = links[index:index + workers * 2]
+                index += len(chunk)
+                for row in pool.map(extract, chunk):
+                    if row and len(results) < max_results:
+                        results.append(row)
+                        print(f'[{len(results)}/{max_results}] OK: {row["Nama Usaha"]}')
+
         b.close()
     
     # Do NOT persist yet: history is saved by the caller only after the Sheets
@@ -370,8 +447,6 @@ if __name__ == '__main__':
     df['Draft Pesan Penawaran'] = ""
     df['Link WA Sekali Klik'] = ""
     
-    social_domains = ('instagram.com','facebook.com','linktr.ee','drive.google.com','bit.ly','sites.google.com','localo.site')
-    
     for idx, row in df.iterrows():
         nama = str(row['Nama Usaha'] or '')
         phone = str(row['Telepon / WA'] or '')
@@ -379,7 +454,7 @@ if __name__ == '__main__':
         
         c_phone = clean_phone(phone)
             
-        if web != '-' and not any(s in web.lower() for s in social_domains):
+        if web != '-' and not any(s in web.lower() for s in SOCIAL_DOMAINS):
             pesan = (
                 f"Halo Kak, salam kenal saya dari tim WednesDev. "
                 f"Kami lihat {nama} di Google Maps review-nya bagus banget, selamat ya Kak! "
